@@ -7,6 +7,13 @@ name: Build saqqarah_loader.c (adaptasi dari sixseas_loader v4) - compile + dry-
 # .github/workflows/build-saqqarah-loader.yml, lalu jalankan manual lewat
 # tab Actions (workflow_dispatch).
 #
+# v5: perbaikan compile error DRYRUN - g_entry_lo/g_entry_hi hanya ada
+# dlm build CAN_EXEC, dipakai tanpa guard di exec_child_pe() v4 (error
+# 'undeclared' saat compile -DDRYRUN). Skrg dibungkus #ifdef CAN_EXEC spt
+# field itu didefinisikan, sedangkan mmap/memcpy TETAP tanpa guard (sama
+# dgn pola load_pe() asli - DRYRUN tetap memetakan memori scr nyata, cuma
+# tidak lompat ke entry/pasang signal handler).
+#
 # v4: CreateProcessA kini benar2 memetakan PE anak (launcher 2-tahap:
 # Saqqarah.exe menulis+menjalankan Saqqarah.dat sbg proses anak) DI PROSES
 # LOADER YANG SAMA via exec_child_pe(), bukan di-stub gagal spt sebelumnya -
@@ -2930,30 +2937,22 @@ jobs:
               fprintf(stderr, "[sl] exec_child_pe: '%s' valid PE32 x86, imagebase=0x%x sizeimage=0x%x\n",
                       path, opt->imagebase, opt->sizeimage);
           
-          #ifdef CAN_EXEC
-              /* Unmap image LAMA (launcher) dulu - penting kalau base baru overlap base lama. */
-              if (g_mem && g_filesize) munmap(g_mem, g_filesize ? g_filesize : 0x1000);
-              /* g_filesize di atas adalah ukuran file lama, bukan ukuran mapping lama -
-                 mapping lama sesungguhnya sizeimage punya opt header lama yg sudah
-                 tidak kita simpan terpisah. munmap dgn ukuran salah itu aman di Linux
-                 (munmap hanya melepas halaman yg ditunjuk dlm range, kelebihan/kekurangan
-                 byte dibulatkan ke page boundary) - TAPI utk kehati2an, unmap seluruh
-                 range 0 - 0xFFFFFFFF scope tidak praktis. Pendekatan lebih aman: biarkan
-                 mapping lama (launcher, kecil ~1.6MB) menganggur di address space -
-                 hanya unmap kalau base baru PERSIS sama dgn base lama. */
-              void *g_mem_old = g_mem; size_t sizeimage_old_guess = g_filesize;
-              (void)g_mem_old; (void)sizeimage_old_guess;
-          #endif
+              /* Unmap image LAMA (launcher) dulu - penting kalau base baru overlap base
+                 lama (dua PE berbeda, ImageBase masing2 sendiri, kebetulan sering sama
+                 krn default linker 0x400000). Dilakukan TANPA guard CAN_EXEC, sama spt
+                 mmap di load_pe() asli (yg juga tanpa guard) - DRYRUN tetap memetakan
+                 memori scr nyata, cuma tidak lompat ke entry/pasang signal handler. */
+              void *g_mem_old = g_mem; size_t fsize_old = g_filesize;
+              if (g_mem_old) munmap(g_mem_old, fsize_old ? fsize_old : 0x1000);
           
               g_image_base = opt->imagebase;
-          #ifdef CAN_EXEC
               void *newmem = mmap((void *)(uintptr_t)opt->imagebase, opt->sizeimage, PROT_READ | PROT_WRITE | PROT_EXEC,
                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
               if (newmem == MAP_FAILED || (uintptr_t)newmem != opt->imagebase) {
-                  /* Base baru bentrok (kemungkinan sama dgn base launcher lama yg masih
-                     terpetakan) - coba unmap base lama scr eksplisit lalu map ulang. */
-                  TR("exec_child_pe: map di base asli gagal (%s), coba unmap base lama & ulangi\n", strerror(errno));
-                  if (g_mem) munmap(g_mem, 0x200000 > g_filesize ? 0x200000 : g_filesize); /* tebakan ukuran generos, aman di Linux kalau sebagian tidak termapping */
+                  /* Base baru masih bentrok (mis. sisa mapping lain) - coba unmap paksa
+                     rentang generos di base itu lalu ulangi sekali. */
+                  TR("exec_child_pe: map di base asli gagal (%s), coba unmap paksa & ulangi\n", strerror(errno));
+                  munmap((void *)(uintptr_t)opt->imagebase, 0x400000); /* rentang generos 4MB, aman di Linux walau sebagian belum termapping */
                   newmem = mmap((void *)(uintptr_t)opt->imagebase, opt->sizeimage, PROT_READ | PROT_WRITE | PROT_EXEC,
                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
                   if (newmem == MAP_FAILED || (uintptr_t)newmem != opt->imagebase) {
@@ -2962,9 +2961,10 @@ jobs:
                   }
               }
               g_mem = newmem; g_filesize = fsize;
-          #endif
               memcpy(g_mem, buf, opt->sizehdrs);
-              g_entry_lo = 0; g_entry_hi = 0; /* reset batas .text utk SIGSEGV dump, punya PE anak sendiri */
+          #ifdef CAN_EXEC
+              g_entry_lo = 0; g_entry_hi = 0; /* reset batas .text utk SIGSEGV dump, punya PE anak sendiri (field ini hanya ada dlm build CAN_EXEC) */
+          #endif
               for (int i = 0; i < coff->nsec; i++) {
                   size_t n = sec[i].rawsize; if (sec[i].vsize && sec[i].vsize < n) n = sec[i].vsize;
                   if (sec[i].rawptr + n > fsize) n = fsize - sec[i].rawptr;
