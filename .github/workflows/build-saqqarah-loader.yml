@@ -42,12 +42,30 @@ jobs:
       - name: Checkout repo (supaya game/Saqqarah.exe yang sudah di-commit, jika ada, ikut terbaca)
         uses: actions/checkout@v4
 
-      - name: Install gcc multilib + SDL2 dev (i386) + libopenjp2 dev (i386) untuk compile -m32
+      - name: Install gcc multilib + SDL2 dev (i386) untuk compile -m32
         timeout-minutes: 5
         run: |
           sudo dpkg --add-architecture i386
           sudo apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=15
-          sudo apt-get install -y gcc-multilib g++-multilib libsdl2-dev:i386 libopenjp2-7-dev:i386 pkg-config
+          sudo apt-get install -y gcc-multilib g++-multilib libsdl2-dev:i386 pkg-config cmake git
+
+      - name: Compile libopenjp2 STATIS dari source (-m32), supaya out_loader tidak butuh libopenjp2.so.7 di device
+        timeout-minutes: 8
+        # v3: device target (muOS/Anbernic ARM, loader x86 lewat box86) TIDAK
+        # punya libopenjp2.so.7 terpasang - "Error loading needed lib
+        # libopenjp2.so.7" dikonfirmasi dari log run_saqqarah.sh. Solusi:
+        # bundle openjpeg STATIS ke dalam out_loader, supaya tidak ada
+        # dependency .so eksternal J2K sama sekali di device.
+        run: |
+          git clone --depth 1 --branch v2.5.0 https://github.com/uclouvain/openjpeg.git openjpeg-src
+          cd openjpeg-src
+          mkdir build && cd build
+          cmake .. -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DBUILD_CODEC=OFF -DBUILD_THIRDPARTY=OFF \
+                   -DCMAKE_C_FLAGS="-m32" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/tmp/openjp2-static
+          make -j"$(nproc)"
+          make install
+          find /tmp/openjp2-static -name '*.a' -o -name '*.h' | sort
+          echo "libopenjp2.a statis (-m32) siap di /tmp/openjp2-static"
 
       - name: Tulis source saqqarah_loader.c (inline, dari workflow ini)
         run: |
@@ -2887,7 +2905,7 @@ jobs:
           grep -q 'J2K_OpenCustom' src/saqqarah_loader.c || { echo "!! shim j2k tidak ketemu - cek source"; exit 1; }
           echo "saqqarah_loader.c OK (renderer v4 + shim j2k terkonfirmasi ada)"
 
-      - name: Compile (mode normal, -m32, CAN_EXEC + SDL2 + openjpeg aktif)
+      - name: Compile (mode normal, -m32, CAN_EXEC + SDL2 + openjpeg STATIS)
         timeout-minutes: 3
         run: |
           export PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig:/usr/lib/i386-linux-gnu/pkgconfig/
@@ -2898,17 +2916,21 @@ jobs:
             SDL_CFLAGS=""
             SDL_LIBS="-L/usr/lib/i386-linux-gnu -lSDL2"
           fi
-          OPENJP2_CFLAGS="$(pkg-config --cflags libopenjp2 2>/dev/null)"
-          OPENJP2_LIBS="$(pkg-config --libs libopenjp2 2>/dev/null)"
-          if [ -z "$OPENJP2_LIBS" ]; then
-            OPENJP2_CFLAGS="-I/usr/include/i386-linux-gnu/openjpeg-2.4 -I/usr/include/openjpeg-2.4"
-            OPENJP2_LIBS="-lopenjp2"
-          fi
+          OPENJP2_INC=$(dirname "$(find /tmp/openjp2-static -name openjpeg.h | head -n1)")
+          OPENJP2_LIB=$(find /tmp/openjp2-static -name 'libopenjp2.a' | head -n1)
+          echo "OPENJP2_INC=$OPENJP2_INC"
+          echo "OPENJP2_LIB=$OPENJP2_LIB"
+          test -n "$OPENJP2_INC" || { echo "!! header openjpeg.h statis tidak ketemu"; exit 1; }
+          test -n "$OPENJP2_LIB" || { echo "!! libopenjp2.a statis tidak ketemu"; exit 1; }
           echo "SDL_CFLAGS=$SDL_CFLAGS  SDL_LIBS=$SDL_LIBS"
-          echo "OPENJP2_CFLAGS=$OPENJP2_CFLAGS  OPENJP2_LIBS=$OPENJP2_LIBS"
-          gcc -m32 -O1 -o out_loader src/saqqarah_loader.c $SDL_CFLAGS $SDL_LIBS $OPENJP2_CFLAGS $OPENJP2_LIBS -lpthread -ldl -lm
-          echo "Compile OK (mode normal, -m32, GLES2 via SDL_GL_GetProcAddress, j2k via libopenjp2)"
+          # -l:libopenjp2.a (path langsung, bukan -lopenjp2) agar linker TIDAK
+          # mencari versi .so dinamis sama sekali - hasil akhir out_loader jadi
+          # tidak butuh libopenjp2.so.7 apapun saat dijalankan di device.
+          gcc -m32 -O1 -o out_loader src/saqqarah_loader.c -I"$OPENJP2_INC" $SDL_CFLAGS $SDL_LIBS "$OPENJP2_LIB" -lpthread -ldl -lm
+          echo "Compile OK (mode normal, -m32, GLES2 via SDL_GL_GetProcAddress, j2k via libopenjp2 STATIS)"
           file out_loader
+          echo "== cek dependency dinamis out_loader (libopenjp2 TIDAK boleh muncul) =="
+          ldd out_loader 2>&1 | grep -i openjp && { echo "!! masih ada dependency openjp2 dinamis - static link gagal"; exit 1; } || echo "OK: tidak ada dependency openjp2 dinamis"
 
       - name: Compile (mode DRYRUN eksplisit, sebagai pembanding)
         timeout-minutes: 3
