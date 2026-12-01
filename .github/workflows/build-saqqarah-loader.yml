@@ -7,6 +7,12 @@ name: Build saqqarah_loader.c (adaptasi dari sixseas_loader v4) - compile + dry-
 # .github/workflows/build-saqqarah-loader.yml, lalu jalankan manual lewat
 # tab Actions (workflow_dispatch).
 #
+# v2: perbaikan build error dari CI run pertama - opj_stream_create_default_memory_stream
+# TERNYATA TIDAK ADA di libopenjp2 manapun (undefined reference saat link).
+# Diganti dgn API resmi: opj_stream_create() + opj_stream_set_user_data +
+# opj_stream_set_read_function/skip/seek (dikonfirmasi dari contoh kode resmi
+# proyek openjpeg).
+#
 # STATUS J2K (lihat komentar di source utk detail):
 #   - 6/8 fungsi j2k-codec.dll solid (pakai libopenjp2 sungguhan utk .jp2/.jp2_a
 #     yg sudah dikonfirmasi JPEG2000 asli).
@@ -2408,12 +2414,57 @@ jobs:
              PERLU VERIFIKASI via --trace: kalau image gagal decode terus, cek log
              "[sl] j2k: OpenCustom arg0=... arg1=..." dan bandingkan arg1 dgn ukuran
              file .jp2 sungguhan di .pac (base.w/h sudah diketahui dari file asli). */
+          /* ---- Memory-backed opj_stream_t, krn opj_stream_create_default_memory_stream
+             BUKAN fungsi resmi libopenjp2 (ternyata tidak ada di libopenjp2 manapun -
+             linker error "undefined reference" dikonfirmasi dari build CI). API resmi
+             yg benar: opj_stream_create() + opj_stream_set_user_data +
+             opj_stream_set_read_function/skip/seek, dibungkus manual di sini. */
+          typedef struct { const uint8_t *buf; OPJ_SIZE_T size; OPJ_SIZE_T pos; } J2kMemSrc;
+          
+          static OPJ_SIZE_T j2k_mem_read(void *dst, OPJ_SIZE_T n, void *data) {
+              J2kMemSrc *m = (J2kMemSrc *)data;
+              OPJ_SIZE_T avail = m->size - m->pos;
+              if (avail == 0) return (OPJ_SIZE_T)-1; /* EOF */
+              OPJ_SIZE_T n2 = n < avail ? n : avail;
+              memcpy(dst, m->buf + m->pos, n2);
+              m->pos += n2;
+              return n2;
+          }
+          static OPJ_OFF_T j2k_mem_skip(OPJ_OFF_T n, void *data) {
+              J2kMemSrc *m = (J2kMemSrc *)data;
+              OPJ_OFF_T avail = (OPJ_OFF_T)(m->size - m->pos);
+              if (n > avail) n = avail;
+              if (n < 0) return -1;
+              m->pos += (OPJ_SIZE_T)n;
+              return n;
+          }
+          static OPJ_BOOL j2k_mem_seek(OPJ_OFF_T n, void *data) {
+              J2kMemSrc *m = (J2kMemSrc *)data;
+              if (n < 0 || (OPJ_SIZE_T)n > m->size) return OPJ_FALSE;
+              m->pos = (OPJ_SIZE_T)n;
+              return OPJ_TRUE;
+          }
+          static void j2k_mem_free(void *data) { (void)data; /* buffer dimiliki caller (game), jangan dibebaskan di sini */ }
+          
+          static opj_stream_t *j2k_stream_from_memory(const void *buf, OPJ_SIZE_T size, J2kMemSrc *src_storage) {
+              src_storage->buf = (const uint8_t *)buf; src_storage->size = size; src_storage->pos = 0;
+              opj_stream_t *stream = opj_stream_create(OPJ_J2K_STREAM_CHUNK_SIZE, OPJ_TRUE /* input */);
+              if (!stream) return NULL;
+              opj_stream_set_user_data(stream, src_storage, j2k_mem_free);
+              opj_stream_set_user_data_length(stream, size);
+              opj_stream_set_read_function(stream, j2k_mem_read);
+              opj_stream_set_skip_function(stream, j2k_mem_skip);
+              opj_stream_set_seek_function(stream, j2k_mem_seek);
+              return stream;
+          }
+          
           static U WINAPI w_J2K_OpenCustom(const void *buf, U size) {
               TR("j2k: OpenCustom buf=%p size=%u (cek: cocok ukuran file .jp2 asli?)\n", buf, (unsigned)size);
               int h = j2k_alloc_handle();
               if (!h) { t_j2k_lasterr = -1; TR("j2k: OpenCustom gagal alokasi handle\n"); return 0; }
               opj_dparameters_t params; opj_set_default_decoder_parameters(&params);
-              opj_stream_t *stream = opj_stream_create_default_memory_stream((void *)buf, size, 1);
+              J2kMemSrc *src_storage = calloc(1, sizeof(J2kMemSrc)); /* hidup selama stream ini (dibebaskan via j2k_mem_free no-op + opj_stream_destroy tidak free user_data sendiri, jadi dibebaskan manual di bawah) */
+              opj_stream_t *stream = j2k_stream_from_memory(buf, (OPJ_SIZE_T)size, src_storage);
               opj_codec_t *codec = opj_create_decompress(OPJ_CODEC_J2K);
               opj_setup_decoder(codec, &params);
               opj_image_t *image = NULL;
@@ -2424,11 +2475,12 @@ jobs:
                   if (image) opj_image_destroy(image);
                   if (codec) opj_destroy_codec(codec);
                   if (stream) opj_stream_destroy(stream);
+                  free(src_storage);
                   g_j2k[h].used = 0; t_j2k_lasterr = -2; return 0;
               }
               g_j2k[h].img = image; g_j2k[h].w = image->x1 - image->x0; g_j2k[h].h = image->y1 - image->y0;
               g_j2k[h].ncomp = image->numcomps;
-              opj_destroy_codec(codec); opj_stream_destroy(stream);
+              opj_destroy_codec(codec); opj_stream_destroy(stream); free(src_storage);
               TR("j2k: OpenCustom OK handle=%d %dx%d ncomp=%d\n", h, g_j2k[h].w, g_j2k[h].h, g_j2k[h].ncomp);
               return (U)h;
           }
