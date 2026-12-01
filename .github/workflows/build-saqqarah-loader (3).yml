@@ -7,28 +7,13 @@ name: Build saqqarah_loader.c (adaptasi dari sixseas_loader v4) - compile + dry-
 # .github/workflows/build-saqqarah-loader.yml, lalu jalankan manual lewat
 # tab Actions (workflow_dispatch).
 #
-# v6: BERDASAR LOG RUN SUNGGUHAN pertama kali di device (exec_child_pe
-# v4/v5 BERHASIL - PE anak Saqqarah.dat termuat, render D3D8 jalan,
-# j2k-codec.dll shim=8 kosong=0). TAPI j2k: OpenCustom decode GAGAL semua -
-# param2 yg saya kira 'size' ternyata berisi angka raksasa (~4.1 miliar)
-# yg dikonfirmasi sbg ALAMAT STACK (0xf699exxx), BUKAN size wajar -
-# signature (buf,size) kemungkinan SALAH. Ditambahkan trace diagnostik
-# detail (dump byte di ReadFile DAN di kedua argumen OpenCustom) utk
-# konfirmasi signature yg benar dari data runtime berikutnya - BELUM ada
-# perbaikan logic decode di versi ini, cuma observasi lebih dalam.
-#
-# v5: perbaikan compile error DRYRUN - g_entry_lo/g_entry_hi hanya ada
-# dlm build CAN_EXEC, dipakai tanpa guard di exec_child_pe() v4 (error
-# 'undeclared' saat compile -DDRYRUN). Skrg dibungkus #ifdef CAN_EXEC spt
-# field itu didefinisikan, sedangkan mmap/memcpy TETAP tanpa guard (sama
-# dgn pola load_pe() asli - DRYRUN tetap memetakan memori scr nyata, cuma
-# tidak lompat ke entry/pasang signal handler).
-#
-# v4: CreateProcessA kini benar2 memetakan PE anak (launcher 2-tahap:
-# Saqqarah.exe menulis+menjalankan Saqqarah.dat sbg proses anak) DI PROSES
-# LOADER YANG SAMA via exec_child_pe(), bukan di-stub gagal spt sebelumnya -
-# dikonfirmasi dari log device: CreateProcessA(Saqqarah.dat) dipanggil lalu
-# launcher exit=0 tanpa pernah sampai ke render/j2k krn stub lama menolak.
+# v_merge: gabungan - basis dari versi 'execv-based CreateProcessA' (lebih
+# aman drpd mmap manual di proses sama) + shim J2K & 46 shim tambahan yg
+# sudah ada di versi ini, PLUS trace ReadFile() ditambahkan (gap diagnostik
+# yg bikin SIGSEGV di seputar common.pac/J2K sulit dilokalisir - crash
+# terjadi SEBELUM log j2k: manapun muncul, jadi kemungkinan root cause
+# bukan di shim J2K itu sendiri, melainkan di titik baca file/pemanggilan
+# lain yg belum ke-trace).
 #
 # v2: perbaikan build error dari CI run pertama - opj_stream_create_default_memory_stream
 # TERNYATA TIDAK ADA di libopenjp2 manapun (undefined reference saat link).
@@ -229,7 +214,7 @@ jobs:
           /* ------------------------------------------------------------------ */
           /* Handle table (file, thread, mutex, find, file-mapping)              */
           /* ------------------------------------------------------------------ */
-          enum { H_FREE, H_FD, H_THREAD, H_MUTEX, H_FIND, H_MAP };
+          enum { H_FREE, H_FD, H_THREAD, H_MUTEX, H_FIND, H_MAP, H_SEM };
           typedef struct { int kind; int fd; void *ptr; size_t len; } Hd;
           static Hd g_h[1024];
           static pthread_mutex_t g_hm = PTHREAD_MUTEX_INITIALIZER;
@@ -411,6 +396,12 @@ jobs:
           extern Shim g_shims[];
           static void *shim_lookup(const char *name) {
               for (Shim *s = g_shims; s->name; s++) if (!strcmp(s->name, name)) return s->fn;
+              /* nama berdekorasi stdcall/cdecl (mis. _J2K_Decode@20): buang '_' depan dan '@N' belakang */
+              if (name[0] == '_' || strchr(name, '@')) {
+                  char tmp[160]; snprintf(tmp, sizeof tmp, "%s", name[0] == '_' ? name + 1 : name);
+                  char *at = strchr(tmp, '@'); if (at) *at = 0;
+                  for (Shim *s = g_shims; s->name; s++) if (!strcmp(s->name, tmp)) return s->fn;
+              }
               return NULL;
           }
           static U WINAPI w_GetModuleHandleA(const char *n) {
@@ -552,7 +543,7 @@ jobs:
           static U WINAPI w_CloseHandle(U h) {
               Hd *p = h_get(h); if (!p) { t_err = 6; return 0; }
               if (p->kind == H_FD && p->fd > 2) close(p->fd);
-              if (p->kind == H_MUTEX) free(p->ptr);
+              if (p->kind == H_MUTEX || p->kind == H_SEM) free(p->ptr);
               if (p->kind == H_FD && p->fd <= 2) return 1;
               h_free(h); return 1;
           }
@@ -560,15 +551,17 @@ jobs:
               (void)ov; Hd *p = h_get(h); if (!p || p->kind != H_FD) { t_err = 6; return 0; }
               ssize_t r = read(p->fd, buf, n); if (r < 0) { t_err = 5; return 0; }
               if (rd) *rd = (U)r;
-              /* v6: trace ReadFile utk korelasi dgn panggilan J2K_OpenCustom sesudahnya -
-                 byte pertama dicetak supaya bisa dicocokkan apakah ini memang data .jp2
-                 (harus mulai dgn magic box "00 00 00 0c 6a 50 20 20" alias jP) dan apakah
-                 pointer `buf` di sini SAMA dgn pointer yg nanti diterima OpenCustom. */
+              /* v_merge: trace ReadFile - gap diagnostik sebelumnya (ReadFile tidak
+                 ter-trace sama sekali) bikin crash SIGSEGV di sekitar J2K/common.pac
+                 sulit dilokalisir persis. Dump header + fd supaya korelasi jelas dgn
+                 CreateFileA/OpenCustom sebelum & sesudahnya. */
               if (n >= 4 && r >= 4) {
                   const uint8_t *b = (const uint8_t *)buf;
                   TR("ReadFile fd=%d n=%u rd=%ld buf=%p header=%02x %02x %02x %02x %02x %02x %02x %02x\n",
                      p->fd, (unsigned)n, (long)r, buf, b[0], b[1], b[2], b[3],
                      r >= 8 ? b[4] : 0, r >= 8 ? b[5] : 0, r >= 8 ? b[6] : 0, r >= 8 ? b[7] : 0);
+              } else {
+                  TR("ReadFile fd=%d n=%u rd=%ld (terlalu kecil utk dump header)\n", p->fd, (unsigned)n, (long)r);
               }
               return 1;
           }
@@ -712,11 +705,12 @@ jobs:
           
           typedef U (WINAPI *ThreadFn)(void *);
           typedef struct { ThreadFn fn; void *arg; pthread_t th; volatile int done; U code; } Thr;
+          static __thread Thr *t_cur;
           #ifdef CAN_EXEC
           static void setup_thread_teb(size_t stack_bytes);
           #endif
           static void *thr_tramp(void *a) {
-              Thr *t = a;
+              Thr *t = a; t_cur = t;
           #ifdef CAN_EXEC
               setup_thread_teb(1 << 20);
           #endif
@@ -2510,25 +2504,37 @@ jobs:
               return stream;
           }
           
+          /* ---- DIAGNOSTIK j2k: dump memori argumen asli (tebakan lama (buf,size) SALAH:
+             arg0 = objek C++ (dword pertama = vtable di .rdata game), arg1 = pointer ke struct di STACK) ---- */
+          static int j2k_addr_ok(U a) {
+              if (a < 0x10000u) return 0;
+              unsigned char v; return mincore((void *)(uintptr_t)(a & ~4095u), 4096, &v) == 0;
+          }
+          static void j2k_dump(const char *tag, U a, int ndw) {
+              if (!j2k_addr_ok(a) || !j2k_addr_ok(a + ndw * 4 - 1)) { fprintf(stderr, "[sl] j2kdump %s=%08x (tidak terpetakan)\n", tag, a); return; }
+              const U *p = (const U *)(uintptr_t)a;
+              for (int i = 0; i < ndw; i += 8) {
+                  fprintf(stderr, "[sl] j2kdump %s+%03x:", tag, i * 4);
+                  for (int k = i; k < i + 8 && k < ndw; k++) fprintf(stderr, " %08x", p[k]);
+                  fprintf(stderr, "\n");
+              }
+          }
+          static void j2k_dump_vtable(U obj) {
+              if (!j2k_addr_ok(obj)) return;
+              U vt = *(const U *)(uintptr_t)obj;
+              if (!j2k_addr_ok(vt)) return;
+              j2k_dump("vtable", vt, 12);
+              for (int i = 0; i < 12; i++) {
+                  U fn = ((const U *)(uintptr_t)vt)[i];
+                  if (!j2k_addr_ok(fn)) continue;
+                  const unsigned char *c = (const unsigned char *)(uintptr_t)fn;
+                  fprintf(stderr, "[sl] j2kdump vfn[%d]=%08x:", i, fn);
+                  for (int k = 0; k < 48; k++) fprintf(stderr, " %02x", c[k]);
+                  fprintf(stderr, "\n");
+              }
+          }
           static U WINAPI w_J2K_OpenCustom(const void *buf, U size) {
-              /* v6: dump byte MENTAH di param1 (buf) DAN coba baca param2 (size) sbg
-                 pointer jg (kalau ternyata itu pointer, bukan angka size langsung) -
-                 utk konfirmasi hipotesis signature yg benar dari data runtime nyata,
-                 krn size=4137282516 dkk jelas bukan angka ukuran wajar (itu alamat
-                 stack 0xf699exxx, bukan size) - kemungkinan param2 sebenarnya POINTER,
-                 bukan size literal. */
-              TR("j2k: OpenCustom RAW arg1(buf)=%p arg2(size_or_ptr)=0x%08x(%u)\n", buf, (unsigned)size, (unsigned)size);
-              if (buf) {
-                  const uint8_t *b = (const uint8_t *)buf;
-                  TR("j2k:   byte di *buf (arg1): %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                     b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
-              }
-              /* coba baca arg2 sbg pointer (kalau valid & bukan alamat gila, tampilkan isinya) */
-              if (size > 0x10000 && size < 0x7fffffff) {
-                  const uint8_t *b2 = (const uint8_t *)(uintptr_t)size;
-                  TR("j2k:   *arg2 kalau ditafsir sbg pointer: %02x %02x %02x %02x %02x %02x %02x %02x (mungkin struct/out-param, bukan size)\n",
-                     b2[0], b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7]);
-              }
+              j2k_dump("arg0", (U)(uintptr_t)buf, 24); j2k_dump("arg1", size, 24); j2k_dump_vtable((U)(uintptr_t)buf);
               TR("j2k: OpenCustom buf=%p size=%u (cek: cocok ukuran file .jp2 asli?)\n", buf, (unsigned)size);
               int h = j2k_alloc_handle();
               if (!h) { t_j2k_lasterr = -1; TR("j2k: OpenCustom gagal alokasi handle\n"); return 0; }
@@ -2620,7 +2626,7 @@ jobs:
               memset(&g_j2k[handle], 0, sizeof g_j2k[handle]);
           }
           
-          static void WINAPI w_J2K_Unlock(U handle) { TR("j2k: Unlock handle=%u (no-op)\n", handle); (void)handle; }
+          static void WINAPI w_J2K_Unlock(U handle) { TR("j2k: Unlock handle=%u (no-op)\n", handle); j2k_dump("unlock", handle, 24); }
           static U WINAPI w_J2K_getLastError(void) { return (U)t_j2k_lasterr; }
           static const char *WINAPI w_J2K_getErrorStr(U errCode) {
               switch ((int)errCode) {
@@ -2680,54 +2686,192 @@ jobs:
              game lanjut jalan tanpa proses anak, bukan crash. Kalau game WAJIB
              proses anak itu utk lanjut (mis. updater/registrasi), perlu loader
              terpisah dipanggil manual utk exe itu dan hasilnya digabung manual. */
-          /* exec_child_pe(): didefinisikan di bawah (dekat load_pe/main) - memetakan PE
-             baru DI PROSES INI JUGA (bukan proses Linux baru) lalu lompat langsung ke
-             entry-nya, menggantikan eksekusi saat ini (spt exec() tapi tanpa syscall
-             exec Linux sungguhan - image lama di-unmap manual dulu). TIDAK PERNAH
-             kembali kalau berhasil. */
-          static void exec_child_pe(const char *path, const char *cmdline);
-          
-          /* ---- CreateProcessA: game ini (Saqqarah.exe) adalah launcher 2-tahap -
-             menulis game engine sesungguhnya ke file sementara (terlihat dari log:
-             CreateFileA(Saqqarah.dat) lalu CreateProcessA(Saqqarah.dat)), lalu
-             men-spawn file itu sbg proses "anak". Loader TIDAK spawn proses Linux
-             baru (box86 cuma bisa jalankan SATU proses x86 per invocation) -
-             sebagai gantinya, PE anak ini DIPETAKAN ULANG ke proses loader yang
-             SAMA (exec_child_pe), menggantikan image Saqqarah.exe yang sedang
-             berjalan. Fungsi ini TIDAK PERNAH kembali ke caller kalau app anak
-             valid PE32 x86 - baris2 setelah panggilan CreateProcessA di game
-             launcher asli (biasanya cuma delete temp file + ExitProcess) TIDAK
-             akan sempat jalan, PAS SEPERTI perilaku Win32 asli kalau launcher
-             memang menunggu proses anak lalu keluar. */
+          static char g_self[PATH_MAX]; /* path out_loader sendiri, diisi di main() */
           static U WINAPI w_CreateProcessA(const char *app, char *cmdline, void *psa, void *tsa, U inherit,
                                             U flags, void *env, const char *curdir, void *si, void *pi) {
               (void)psa;(void)tsa;(void)inherit;(void)flags;(void)env;(void)curdir;(void)si;(void)pi;
+              TR("CreateProcessA(app=%s cmdline=%s)\n", app ? app : "(null)", cmdline ? cmdline : "(null)");
+              /* Saqqarah.exe cuma LAUNCHER: ia menulis game asli ke Saqqarah.dat (sebuah PE) lalu
+                 CreateProcessA-nya. Loader hanya memetakan satu PE per proses, jadi kita GANTI
+                 proses ini dgn loader baru utk PE anak (exec) - launcher tak perlu kembali. */
               const char *target = app;
-              char targetbuf[PATH_MAX];
-              if ((!target || !*target) && cmdline) {
-                  /* app bisa NULL, nama exe ada di awal cmdline (dgn/tanpa tanda kutip) - pola umum CreateProcessA */
-                  const char *s = cmdline; while (*s == ' ') s++;
-                  if (*s == '"') { s++; const char *e = strchr(s, '"'); size_t n = e ? (size_t)(e - s) : strlen(s);
-                      if (n >= sizeof targetbuf) n = sizeof targetbuf - 1; memcpy(targetbuf, s, n); targetbuf[n] = 0; }
-                  else { const char *e = strchr(s, ' '); size_t n = e ? (size_t)(e - s) : strlen(s);
-                      if (n >= sizeof targetbuf) n = sizeof targetbuf - 1; memcpy(targetbuf, s, n); targetbuf[n] = 0; }
-                  target = targetbuf;
+              char tbuf[PATH_MAX];
+              if (!target || !*target) {
+                  /* app NULL: ambil token pertama cmdline (boleh berkutip) */
+                  const char *c = cmdline ? cmdline : ""; size_t k = 0;
+                  if (*c == '"') { c++; while (*c && *c != '"' && k < sizeof tbuf - 1) tbuf[k++] = *c++; }
+                  else { while (*c && *c != ' ' && k < sizeof tbuf - 1) tbuf[k++] = *c++; }
+                  tbuf[k] = 0; target = tbuf;
               }
-              TR("CreateProcessA(app=%s cmdline=%s) -> resolved target='%s'\n",
-                 app ? app : "(null)", cmdline ? cmdline : "(null)", target ? target : "(null)");
-              if (!target || !*target) { t_err = 2; return 0; }
               char p[PATH_MAX]; wpath(target, p);
-              if (access(p, F_OK) != 0) {
-                  TR("CreateProcessA: '%s' tidak ketemu di filesystem (%s) - stub gagal halus\n", p, strerror(errno));
-                  t_err = 2; return 0;
+              FILE *tf = fopen(p, "rb"); unsigned char mz[2] = {0, 0};
+              if (tf) { if (fread(mz, 1, 2, tf) != 2) mz[0] = 0; fclose(tf); }
+              if (mz[0] == 'M' && mz[1] == 'Z') {
+                  fprintf(stderr, "[sl] CreateProcessA: exec loader utk PE anak: %s\n", p);
+                  fflush(NULL);
+                  char *av[8]; int n = 0;
+                  av[n++] = g_self;
+                  if (g_trace) av[n++] = (char *)"--trace";
+                  av[n++] = (char *)"--root"; av[n++] = g_root;
+                  av[n++] = p; av[n] = NULL;
+                  execv(g_self, av);
+                  fprintf(stderr, "[sl] execv gagal: %s\n", strerror(errno));
+              } else {
+                  fprintf(stderr, "[sl] CreateProcessA: %s bukan PE/tidak ada\n", p);
               }
-              fprintf(stderr, "[sl] CreateProcessA: mengganti image proses dgn PE anak '%s' (exec_child_pe, TIDAK KEMBALI)\n", p);
-              exec_child_pe(p, cmdline ? cmdline : target);
-              /* exec_child_pe TIDAK kembali kalau berhasil. Kalau sampai sini, PE anak gagal dimuat - 
-                 anggap CreateProcessA gagal sopan drpd crash total. */
-              t_err = 11; /* ERROR_BAD_FORMAT */
+              t_err = 2;
               return 0;
           }
+          
+          /* ------------------------------------------------------------------ */
+          /* Shim tambahan utk game asli Saqqarah.dat (46 import yg tadinya kosong) */
+          /* ------------------------------------------------------------------ */
+          typedef struct { volatile I count; I max; } SemObj;
+          static U WINAPI w_CreateSemaphoreA(void *sa, I init, I max, const char *name) {
+              (void)sa;(void)name; SemObj *o = calloc(1, sizeof *o); o->count = init; o->max = max > 0 ? max : 0x7fffffff;
+              t_err = 0; return h_alloc(H_SEM, -1, o);
+          }
+          static U WINAPI w_ReleaseSemaphore(U h, I n, I *prev) {
+              Hd *p = h_get(h); if (!p || p->kind != H_SEM) { t_err = 6; return 0; }
+              SemObj *o = p->ptr; if (prev) *prev = o->count;
+              if (o->count + n > o->max) { t_err = 298; return 0; }
+              __sync_fetch_and_add(&o->count, n); return 1;
+          }
+          static U WINAPI w_ReleaseMutex(U h) { (void)h; return 1; }
+          static U WINAPI w_WaitForSingleObject(U h, U ms) {
+              uint64_t waited = 0;
+              for (;;) {
+                  Hd *p = h_get(h);
+                  if (!p) return 0;
+                  if (p->kind == H_THREAD) { if (((Thr *)p->ptr)->done) return 0; }
+                  else if (p->kind == H_SEM) {
+                      SemObj *o = p->ptr; I c = o->count;
+                      if (c > 0 && __sync_bool_compare_and_swap(&o->count, c, c - 1)) return 0;
+                  } else return 0;
+                  if (ms != 0xFFFFFFFFu && waited >= ms) return 0x102;
+                  usleep(1000); waited++;
+              }
+          }
+          static void WINAPI w_ExitThread(U code) {
+              if (t_cur) { t_cur->code = code; t_cur->done = 1; pthread_exit(NULL); }
+              exit((int)code);
+          }
+          static I WINAPI w_InterlockedCompareExchange(volatile I *d, I ex, I cmp) { return __sync_val_compare_and_swap(d, cmp, ex); }
+          static U WINAPI w_RemoveDirectoryA(const char *n) { char p[PATH_MAX]; wpath(n, p); if (rmdir(p)) { t_err = errno == ENOENT ? 3 : 5; return 0; } return 1; }
+          static U WINAPI w_MoveFileA(const char *a, const char *b) {
+              char p1[PATH_MAX], p2[PATH_MAX]; wpath(a, p1); wpath(b, p2);
+              if (rename(p1, p2)) { t_err = errno == ENOENT ? 2 : 5; return 0; } return 1;
+          }
+          static void sl_ft_unix(uint32_t *out, time_t t) { uint64_t v = ((uint64_t)t + 11644473600ull) * 10000000ull; out[0] = (uint32_t)v; out[1] = (uint32_t)(v >> 32); }
+          static U WINAPI w_GetFileAttributesExA(const char *n, U level, void *info) {
+              (void)level; char p[PATH_MAX]; struct stat st; wpath(n, p);
+              if (stat(p, &st)) { t_err = 2; return 0; }
+              uint32_t *d = info; memset(d, 0, 36);
+              d[0] = S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+              sl_ft_unix(d + 1, st.st_ctime); sl_ft_unix(d + 3, st.st_atime); sl_ft_unix(d + 5, st.st_mtime);
+              d[7] = (uint32_t)((uint64_t)st.st_size >> 32); d[8] = (uint32_t)st.st_size;
+              return 1;
+          }
+          static U WINAPI w_GetDateFormatA(U loc, U fl, const uint16_t *st, const char *fmt, char *buf, I cch) {
+              (void)loc;(void)fl;(void)fmt; char tmp[32]; time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
+              int y = st ? st[0] : tm.tm_year + 1900, m = st ? st[1] : tm.tm_mon + 1, dd = st ? st[3] : tm.tm_mday;
+              int n = snprintf(tmp, sizeof tmp, "%02d/%02d/%04d", m, dd, y) + 1;
+              if (!cch) return (U)n; if (cch < n) { t_err = 122; return 0; }
+              memcpy(buf, tmp, n); return (U)n;
+          }
+          static U WINAPI w_GetTimeFormatA(U loc, U fl, const uint16_t *st, const char *fmt, char *buf, I cch) {
+              (void)loc;(void)fl;(void)fmt; char tmp[32]; time_t t = time(NULL); struct tm tm; localtime_r(&t, &tm);
+              int h = st ? st[4] : tm.tm_hour, mi = st ? st[5] : tm.tm_min, sc = st ? st[6] : tm.tm_sec;
+              int n = snprintf(tmp, sizeof tmp, "%02d:%02d:%02d", h, mi, sc) + 1;
+              if (!cch) return (U)n; if (cch < n) { t_err = 122; return 0; }
+              memcpy(buf, tmp, n); return (U)n;
+          }
+          /* WINMM */
+          static U WINAPI w_timeGetTime(void) { return w_GetTickCount(); }
+          static U WINAPI w_timeBeginPeriod(U ms) { (void)ms; return 0; }
+          /* SHLWAPI */
+          static U WINAPI w_PathRemoveFileSpecA(char *path) {
+              if (!path) return 0;
+              char *s1 = strrchr(path, '\\'), *s2 = strrchr(path, '/'); char *s = s1 > s2 ? s1 : s2;
+              if (!s) { if (path[0]) { path[0] = 0; return 1; } return 0; }
+              if (s == path || (s == path + 2 && path[1] == ':')) { if (s[1]) { s[1] = 0; return 1; } return 0; }
+              *s = 0; return 1;
+          }
+          /* SHELL32 / ADVAPI32 */
+          static U WINAPI w_ExtractIconA(U inst, const char *f, U idx) { (void)inst;(void)f;(void)idx; return 0; }
+          static U WINAPI w_RegSetValueExA(U k, const char *n, U r, U t, const void *d, U c) { (void)k;(void)n;(void)r;(void)t;(void)d;(void)c; return 0; }
+          static U WINAPI w_RegCreateKeyExA(U k, const char *sub, U r, char *cls, U opt, U sam, void *sa, U *out, U *disp) {
+              (void)k;(void)sub;(void)r;(void)cls;(void)opt;(void)sam;(void)sa;
+              if (out) *out = 0x7e570001u; if (disp) *disp = 1; return 0;
+          }
+          static U WINAPI w_RegDeleteKeyA(U k, const char *sub) { (void)k;(void)sub; return 2; }
+          /* GDI32 (dummy; game tak menggambar lewat GDI di jalur D3D) */
+          static U WINAPI w_SetROP2(U dc, I m) { (void)dc;(void)m; return 13; }
+          static U WINAPI w_GetStockObject(I i) { (void)i; return 0x6d010001u; }
+          static U WINAPI w_SelectObject(U dc, U o) { (void)dc;(void)o; return 0x6d010001u; }
+          static U WINAPI w_Rectangle(U dc, I a, I b, I c, I d) { (void)dc;(void)a;(void)b;(void)c;(void)d; return 1; }
+          #ifdef CAN_EXEC
+          /* USER32 */
+          static U WINAPI w_TrackMouseEvent(void *p) { (void)p; return 1; }
+          static U WINAPI w_SetWindowLongA(U hwnd, I idx, I v) { (void)hwnd;(void)idx;(void)v; return 0; }
+          static U WINAPI w_GetClassInfoExA(U inst, const char *cls, void *wc) { (void)inst;(void)cls;(void)wc; t_err = 1411; return 0; }
+          static U WINAPI w_GetForegroundWindow(void) { return 0x1001; }
+          static U WINAPI w_SetTimer(U hwnd, U id, U ms, void *fn) { (void)hwnd;(void)ms;(void)fn; return id ? id : 1; }
+          static U WINAPI w_GetDesktopWindow(void) { return 0x1002; }
+          static U WINAPI w_GetWindowDC(U hwnd) { return w_GetDC(hwnd); }
+          static U WINAPI w_ReleaseCapture(void) { return 1; }
+          static U WINAPI w_SetCapture(U hwnd) { (void)hwnd; return 0; }
+          static U WINAPI w_ClipCursor(const void *r) { (void)r; return 1; }
+          static U WINAPI w_DestroyWindow(U hwnd) { (void)hwnd; return 1; }
+          /* OpenAL tambahan (cdecl passthrough) */
+          static void CDECL_ w_alSourcePause(U src) { typedef void (*F)(U); static F f; if(!f) f=(F)al_sym("alSourcePause"); if(f) f(src); }
+          static void CDECL_ w_alSource3f(U src, I param, float a, float b, float c) { typedef void (*F)(U,I,float,float,float); static F f; if(!f) f=(F)al_sym("alSource3f"); if(f) f(src,param,a,b,c); }
+          static I    CDECL_ w_alGetEnumValue(const char *n) { typedef I (*F)(const char*); static F f; if(!f) f=(F)al_sym("alGetEnumValue"); return f ? f(n) : 0; }
+          static const char *CDECL_ w_alcGetString(void *dev, I param) { typedef const char *(*F)(void*,I); static F f; if(!f) f=(F)al_sym("alcGetString"); return f ? f(dev,param) : ""; }
+          static I    CDECL_ w_alGetError(void) { typedef I (*F)(void); static F f; if(!f) f=(F)al_sym("alGetError"); return f ? f() : 0; }
+          #endif
+          
+          /* ------------------------------------------------------------------ */
+          /* MSVCRT mini (dipakai j2k-codec.dll ASLI yg dimuat sbg modul PE)        */
+          /* ------------------------------------------------------------------ */
+          static void WINAPI w_GetSystemTime(uint16_t *st) {
+              time_t t = time(NULL); struct tm tm; gmtime_r(&t, &tm);
+              st[0] = (uint16_t)(tm.tm_year + 1900); st[1] = (uint16_t)(tm.tm_mon + 1); st[2] = (uint16_t)tm.tm_wday; st[3] = (uint16_t)tm.tm_mday;
+              st[4] = (uint16_t)tm.tm_hour; st[5] = (uint16_t)tm.tm_min; st[6] = (uint16_t)tm.tm_sec; st[7] = 0;
+          }
+          static void *crt_new(unsigned n) { return malloc(n ? n : 1); }
+          static void crt_delete(void *p) { free(p); }
+          static void *crt_malloc(size_t n) { return malloc(n); }
+          static void crt_free(void *p) { free(p); }
+          static FILE *crt_fopen(const char *n, const char *m) { char p[PATH_MAX]; wpath(n, p); return fopen(p, m); }
+          static int crt_fclose(FILE *f) { return f ? fclose(f) : -1; }
+          static int crt_fflush(FILE *f) { return f ? fflush(f) : 0; }
+          static int crt_fseek(FILE *f, long o, int w) { return f ? fseek(f, o, w) : -1; }
+          static size_t crt_fread(void *b, size_t s2, size_t n, FILE *f) { return f ? fread(b, s2, n, f) : 0; }
+          static size_t crt_fwrite(const void *b, size_t s2, size_t n, FILE *f) { return f ? fwrite(b, s2, n, f) : 0; }
+          static int crt_fgetc(FILE *f) { return f ? fgetc(f) : -1; }
+          static int crt_fputc(int c, FILE *f) { return f ? fputc(c, f) : -1; }
+          static int crt_fprintf(FILE *f, const char *fmt, ...) {
+              if (!f) return 0;
+              va_list ap; va_start(ap, fmt); int r = vfprintf(f, fmt, ap); va_end(ap); return r;
+          }
+          static int crt_vsprintf(char *b, const char *fmt, va_list ap) { return vsprintf(b, fmt, ap); }
+          static int crt_rand(void) { return rand(); }
+          static void crt_srand(unsigned s2) { srand(s2); }
+          static int crt_system(const char *c) { (void)c; return -1; }
+          static int crt_strnicmp(const char *a, const char *b, size_t n) { return strncasecmp(a, b, n); }
+          static void *crt_onexit(void *fn) { return fn; }
+          static void *crt_dllonexit(void *fn, void **b, void **e) { (void)b; (void)e; return fn; }
+          static void crt_initterm(void (**a)(void), void (**b)(void)) { for (; a < b; a++) if (*a) (*a)(); }
+          static int crt_exc_handler(void) { return 1; /* ExceptionContinueSearch */ }
+          static int g_crt_adjust_fdiv;
+          #if defined(CAN_EXEC) && defined(__i386__)
+          /* _ftol: nilai di st(0) -> int64 (edx:eax), dipotong (truncate) */
+          __asm__(".text\n.globl sl_ftol_impl\nsl_ftol_impl:\n"
+                  "  subl $12,%esp\n  fnstcw (%esp)\n  movzwl (%esp),%eax\n  orw $0x0c00,%ax\n  movw %ax,2(%esp)\n"
+                  "  fldcw 2(%esp)\n  fistpll 4(%esp)\n  fldcw (%esp)\n  movl 4(%esp),%eax\n  movl 8(%esp),%edx\n  addl $12,%esp\n  ret\n");
+          extern void sl_ftol_impl(void);
+          #endif
           /* ---- wvsprintfA: cdecl-ish tapi dipanggil varargs WINAPI (stdcall) di
              Win32 asli - USER32 wvsprintfA(buf, fmt, va_list_ptr). Implementasi ini
              terima langsung sbg varargs C, cukup utk pola pemanggilan umum (format
@@ -2765,6 +2909,11 @@ jobs:
               /* KERNEL32 tambahan khusus Saqqarah */
               X(DeleteFileA), X(GetThreadLocale), X(GetVolumeInformationA), X(GetDriveTypeA),
               X(GetExitCodeProcess), X(GetFullPathNameA), X(CreateProcessA),
+              X(CreateSemaphoreA), X(ReleaseSemaphore), X(ReleaseMutex), X(WaitForSingleObject), X(ExitThread),
+              X(InterlockedCompareExchange), X(RemoveDirectoryA), X(MoveFileA), X(GetFileAttributesExA),
+              X(GetDateFormatA), X(GetTimeFormatA), X(timeGetTime), X(timeBeginPeriod), X(PathRemoveFileSpecA),
+              X(ExtractIconA), X(RegSetValueExA), X(RegCreateKeyExA), X(RegDeleteKeyA),
+              X(SetROP2), X(GetStockObject), X(SelectObject), X(Rectangle),
               /* ADVAPI32 */
               X(RegOpenKeyA), X(RegOpenKeyExA), X(RegQueryValueExA), X(RegCloseKey),
               /* SHFolder */
@@ -2785,6 +2934,24 @@ jobs:
               X(SetCursorPos), X(GetCursorPos), X(ShowWindow), X(UpdateWindow), X(UnregisterClassA), X(PostQuitMessage),
               X(GetDC), X(GetClientRect), X(ScreenToClient),
               X(wvsprintfA),
+              X(TrackMouseEvent), X(SetWindowLongA), X(GetClassInfoExA), X(GetForegroundWindow), X(SetTimer),
+              X(GetDesktopWindow), X(GetWindowDC), X(ReleaseCapture), X(SetCapture), X(ClipCursor), X(DestroyWindow),
+              X(alSourcePause), X(alSource3f), X(alGetEnumValue), X(alcGetString), X(alGetError),
+              /* MSVCRT + KERNEL32 tambahan utk j2k-codec.dll asli */
+              X(GetSystemTime),
+              { "??2@YAPAXI@Z", (void *)crt_new }, { "??3@YAXPAX@Z", (void *)crt_delete },
+              { "malloc", (void *)crt_malloc }, { "free", (void *)crt_free },
+              { "fopen", (void *)crt_fopen }, { "fclose", (void *)crt_fclose }, { "fflush", (void *)crt_fflush },
+              { "fseek", (void *)crt_fseek }, { "fread", (void *)crt_fread }, { "fwrite", (void *)crt_fwrite },
+              { "fgetc", (void *)crt_fgetc }, { "fputc", (void *)crt_fputc }, { "fprintf", (void *)crt_fprintf },
+              { "vsprintf", (void *)crt_vsprintf }, { "rand", (void *)crt_rand }, { "srand", (void *)crt_srand },
+              { "system", (void *)crt_system }, { "_strnicmp", (void *)crt_strnicmp },
+              { "_onexit", (void *)crt_onexit }, { "__dllonexit", (void *)crt_dllonexit }, { "_initterm", (void *)crt_initterm },
+              { "__CxxFrameHandler", (void *)crt_exc_handler }, { "_except_handler3", (void *)crt_exc_handler },
+              { "_adjust_fdiv", (void *)&g_crt_adjust_fdiv },
+          #ifdef __i386__
+              { "_ftol", (void *)sl_ftol_impl },
+          #endif
               /* OpenAL32 */
               X(alSourceUnqueueBuffers), X(alGetSourcei), X(alDeleteSources), X(alIsSource), X(alSourceStop), X(alSourcePlay),
               X(alSourceQueueBuffers), X(alBufferData), X(alGenBuffers), X(alSourcei), X(alSourcefv), X(alGenSources),
@@ -2888,6 +3055,89 @@ jobs:
           #endif
           }
           
+          /* ------------------------------------------------------------------ */
+          /* Muat j2k-codec.dll ASLI (PE32 x86) ke proses ini, lalu pakai export-nya   */
+          /* langsung (lebih akurat daripada reimplementasi openjpeg). Env              */
+          /* SL_J2K_SHIM=1 memaksa kembali ke shim openjpeg lama.                       */
+          /* ------------------------------------------------------------------ */
+          #ifdef CAN_EXEC
+          static uint8_t *g_dll_base; static U g_dll_entry_rva; static int g_real_state;
+          typedef struct { char name[72]; U rva; } DllExp;
+          static DllExp g_dll_exp[96]; static int g_dll_nexp;
+          static void *dll_export(const char *nm) {
+              for (int i = 0; i < g_dll_nexp; i++) if (!strcmp(g_dll_exp[i].name, nm)) return g_dll_base + g_dll_exp[i].rva;
+              return NULL;
+          }
+          static int load_real_dll(const char *winname) {
+              char p[PATH_MAX]; wpath(winname, p);
+              FILE *f = fopen(p, "rb");
+              if (!f) { fprintf(stderr, "[sl] dll asli %s tidak ada -> pakai shim openjpeg\n", p); return 0; }
+              fseek(f, 0, SEEK_END); size_t fsz = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
+              uint8_t *buf = malloc(fsz); if (fread(buf, 1, fsz, f) != fsz) { fclose(f); free(buf); return 0; } fclose(f);
+              DosHdr *dos = (DosHdr *)buf; if (dos->magic != 0x5A4D) { free(buf); return 0; }
+              CoffHdr *coff = (CoffHdr *)(buf + dos->lfanew); if (coff->sig != 0x4550 || coff->machine != 0x14c) { free(buf); return 0; }
+              OptHdr *opt = (OptHdr *)(coff + 1); if (opt->magic != 0x10b) { free(buf); return 0; }
+              SecHdr *sec = (SecHdr *)((uint8_t *)opt + coff->optsize);
+              uint8_t *base = mmap((void *)(uintptr_t)opt->imagebase, opt->sizeimage, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+              if (base == MAP_FAILED || (uintptr_t)base != opt->imagebase) {
+                  if (base != MAP_FAILED) munmap(base, opt->sizeimage);
+                  base = mmap(NULL, opt->sizeimage, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                  if (base == MAP_FAILED) { free(buf); return 0; }
+              }
+              memcpy(base, buf, opt->sizehdrs);
+              for (int i = 0; i < coff->nsec; i++) {
+                  size_t n = sec[i].rawsize; if (sec[i].vsize && sec[i].vsize < n) n = sec[i].vsize;
+                  if (sec[i].rawptr + n > fsz) n = fsz - sec[i].rawptr;
+                  memcpy(base + sec[i].vaddr, buf + sec[i].rawptr, n);
+              }
+              U delta = (U)((uintptr_t)base - opt->imagebase);
+              if (delta && opt->dir[5][0]) {
+                  uint8_t *r = base + opt->dir[5][0], *rend = r + opt->dir[5][1];
+                  while (r + 8 <= rend) {
+                      U page = ((U *)r)[0], bsz = ((U *)r)[1]; if (bsz < 8) break;
+                      uint16_t *e = (uint16_t *)(r + 8);
+                      for (U k = 0; k < (bsz - 8) / 2; k++) if ((e[k] >> 12) == 3) *(U *)(base + page + (e[k] & 0xfff)) += delta;
+                      r += bsz;
+                  }
+              }
+              /* import -> shim (KERNEL32 + MSVCRT mini) */
+              int miss = 0;
+              ImpDesc *imp = (ImpDesc *)(base + opt->dir[1][0]);
+              for (; imp->name; imp++) {
+                  const char *dn = (const char *)(base + imp->name);
+                  U *oft = (U *)(base + (imp->oft ? imp->oft : imp->ft)); U *ft = (U *)(base + imp->ft);
+                  for (; *oft; oft++, ft++) {
+                      char label[160]; void *fn = NULL;
+                      if (*oft & 0x80000000u) snprintf(label, sizeof label, "%s!#%u", dn, *oft & 0xFFFF);
+                      else { const char *nm = (const char *)(base + *oft + 2); snprintf(label, sizeof label, "%s!%s", dn, nm); fn = shim_lookup(nm); }
+                      if (!fn) { miss++; fprintf(stderr, "  [kosong] (j2k-codec.dll) %s\n", label); }
+                      *ft = fn ? (U)(uintptr_t)fn : make_missing_stub(label);
+                  }
+              }
+              /* export */
+              if (opt->dir[0][0]) {
+                  U *ed = (U *)(base + opt->dir[0][0]); /* chars,ts,maj/min,name,base,nfuncs,nnames,addrfuncs,addrnames,addrords */
+                  U nnames = ed[6]; U *afn = (U *)(base + ed[7]); U *anm = (U *)(base + ed[8]); uint16_t *aord = (uint16_t *)(base + ed[9]);
+                  for (U k = 0; k < nnames && g_dll_nexp < 96; k++) {
+                      snprintf(g_dll_exp[g_dll_nexp].name, sizeof g_dll_exp[0].name, "%s", (const char *)(base + anm[k]));
+                      g_dll_exp[g_dll_nexp].rva = afn[aord[k]]; g_dll_nexp++;
+                  }
+              }
+              g_dll_base = base; g_dll_entry_rva = opt->entry;
+              fprintf(stderr, "[sl] j2k-codec.dll ASLI dimuat di %p (delta=%08x), export=%d, import kosong=%d\n", (void *)base, delta, g_dll_nexp, miss);
+              free(buf);
+              return 1;
+          }
+          static void dll_attach(void) {
+              if (!g_dll_base) return;
+              typedef I (WINAPI *DllMainFn)(void *, U, void *);
+              fprintf(stderr, "[sl] DllMain(j2k-codec.dll, PROCESS_ATTACH) entry=%p\n", (void *)(g_dll_base + g_dll_entry_rva)); fflush(NULL);
+              I r = ((DllMainFn)(uintptr_t)(g_dll_base + g_dll_entry_rva))(g_dll_base, 1, NULL);
+              fprintf(stderr, "[sl] DllMain j2k-codec.dll -> %d\n", (int)r);
+          }
+          #endif
+          
           static uint8_t *g_mem; static size_t g_filesize;
           static U load_pe(const char *path) {
               FILE *f = fopen(path, "rb"); if (!f) { perror(path); exit(1); }
@@ -2928,7 +3178,13 @@ jobs:
                       if (*oft & 0x80000000u) snprintf(label, sizeof label, "%s!#%u", dll, *oft & 0xFFFF);
                       else {
                           const char *nm = (const char *)(g_mem + *oft + 2);
-                          snprintf(label, sizeof label, "%s!%s", dll, nm); fn = shim_lookup(nm);
+                          snprintf(label, sizeof label, "%s!%s", dll, nm);
+          #ifdef CAN_EXEC
+                          if (!strcasecmp(dll, "j2k-codec.dll") && g_real_state == 0)
+                              g_real_state = (!getenv("SL_J2K_SHIM") && load_real_dll("C:\\j2k-codec.dll")) ? 1 : -1;
+                          if (g_real_state == 1 && !strcasecmp(dll, "j2k-codec.dll")) fn = dll_export(nm);
+          #endif
+                          if (!fn) fn = shim_lookup(nm);
                           if (fn && getenv("SL_CALLTRACE")) fn = make_call_trace(nm, fn);
                       }
                       if (fn) ok++; else { miss++; fprintf(stderr, "  [kosong] %s\n", label); }
@@ -2945,117 +3201,6 @@ jobs:
               return entry_va;
           }
           
-          
-          /* ------------------------------------------------------------------ */
-          /* exec_child_pe(): petakan PE anak DI PROSES INI JUGA, ganti image yg    */
-          /* sedang jalan (Saqqarah.exe launcher) dgn PE anak (Saqqarah.dat/exe     */
-          /* sesungguhnya), lalu lompat ke entry-nya. TIDAK KEMBALI kalau sukses.   */
-          /*                                                                        */
-          /* CATATAN PENTING: unmap paksa image lama di base lama SEBELUM map ulang */
-          /* di base baru (base PE anak kemungkinan BEDA dari base launcher, krn    */
-          /* ini 2 executable berbeda dgn ImageBase masing2 sendiri di header PE).  */
-          /* Tidak unmap stack/TEB/g_peb Linux yg sudah ada - itu infrastruktur     */
-          /* proses Linux, tetap valid dipakai ulang oleh PE anak. */
-          /* ------------------------------------------------------------------ */
-          static void exec_child_pe(const char *path, const char *cmdline_child) {
-              FILE *f = fopen(path, "rb");
-              if (!f) { TR("exec_child_pe: fopen '%s' gagal (%s)\n", path, strerror(errno)); return; }
-              fseek(f, 0, SEEK_END); size_t fsize = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
-              uint8_t *buf = malloc(fsize);
-              if (!buf || fread(buf, 1, fsize, f) != fsize) { TR("exec_child_pe: baca '%s' gagal\n", path); fclose(f); free(buf); return; }
-              fclose(f);
-          
-              DosHdr *dos = (DosHdr *)buf;
-              if (dos->magic != 0x5A4D) { TR("exec_child_pe: '%s' bukan MZ (bukan PE valid)\n", path); free(buf); return; }
-              CoffHdr *coff = (CoffHdr *)(buf + dos->lfanew);
-              if (coff->sig != 0x4550 || coff->machine != 0x14c) { TR("exec_child_pe: '%s' bukan PE32 x86\n", path); free(buf); return; }
-              OptHdr *opt = (OptHdr *)(coff + 1);
-              if (opt->magic != 0x10b) { TR("exec_child_pe: '%s' bukan PE32\n", path); free(buf); return; }
-              SecHdr *sec = (SecHdr *)((uint8_t *)opt + coff->optsize);
-          
-              fprintf(stderr, "[sl] exec_child_pe: '%s' valid PE32 x86, imagebase=0x%x sizeimage=0x%x\n",
-                      path, opt->imagebase, opt->sizeimage);
-          
-              /* Unmap image LAMA (launcher) dulu - penting kalau base baru overlap base
-                 lama (dua PE berbeda, ImageBase masing2 sendiri, kebetulan sering sama
-                 krn default linker 0x400000). Dilakukan TANPA guard CAN_EXEC, sama spt
-                 mmap di load_pe() asli (yg juga tanpa guard) - DRYRUN tetap memetakan
-                 memori scr nyata, cuma tidak lompat ke entry/pasang signal handler. */
-              void *g_mem_old = g_mem; size_t fsize_old = g_filesize;
-              if (g_mem_old) munmap(g_mem_old, fsize_old ? fsize_old : 0x1000);
-          
-              g_image_base = opt->imagebase;
-              void *newmem = mmap((void *)(uintptr_t)opt->imagebase, opt->sizeimage, PROT_READ | PROT_WRITE | PROT_EXEC,
-                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-              if (newmem == MAP_FAILED || (uintptr_t)newmem != opt->imagebase) {
-                  /* Base baru masih bentrok (mis. sisa mapping lain) - coba unmap paksa
-                     rentang generos di base itu lalu ulangi sekali. */
-                  TR("exec_child_pe: map di base asli gagal (%s), coba unmap paksa & ulangi\n", strerror(errno));
-                  munmap((void *)(uintptr_t)opt->imagebase, 0x400000); /* rentang generos 4MB, aman di Linux walau sebagian belum termapping */
-                  newmem = mmap((void *)(uintptr_t)opt->imagebase, opt->sizeimage, PROT_READ | PROT_WRITE | PROT_EXEC,
-                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-                  if (newmem == MAP_FAILED || (uintptr_t)newmem != opt->imagebase) {
-                      fprintf(stderr, "[sl] exec_child_pe: GAGAL memetakan PE anak di 0x%x (%s)\n", opt->imagebase, strerror(errno));
-                      free(buf); return;
-                  }
-              }
-              g_mem = newmem; g_filesize = fsize;
-              memcpy(g_mem, buf, opt->sizehdrs);
-          #ifdef CAN_EXEC
-              g_entry_lo = 0; g_entry_hi = 0; /* reset batas .text utk SIGSEGV dump, punya PE anak sendiri (field ini hanya ada dlm build CAN_EXEC) */
-          #endif
-              for (int i = 0; i < coff->nsec; i++) {
-                  size_t n = sec[i].rawsize; if (sec[i].vsize && sec[i].vsize < n) n = sec[i].vsize;
-                  if (sec[i].rawptr + n > fsize) n = fsize - sec[i].rawptr;
-                  memcpy(g_mem + sec[i].vaddr, buf + sec[i].rawptr, n);
-                  TR("exec_child_pe: section %-8.8s va=%08x size=%08x\n", sec[i].name, opt->imagebase + sec[i].vaddr, sec[i].vsize);
-          #ifdef CAN_EXEC
-                  if ((sec[i].chars & 0x20000000u) && !g_entry_lo) { g_entry_lo = opt->imagebase + sec[i].vaddr; g_entry_hi = g_entry_lo + sec[i].vsize; }
-          #endif
-              }
-          
-              int tot_ok = 0, tot_miss = 0;
-              ImpDesc *imp = (ImpDesc *)(g_mem + opt->dir[1][0]);
-              for (; imp->name; imp++) {
-                  const char *dll = (const char *)(g_mem + imp->name);
-                  U *oft = (U *)(g_mem + (imp->oft ? imp->oft : imp->ft)); U *ft = (U *)(g_mem + imp->ft);
-                  int ok = 0, miss = 0;
-                  for (; *oft; oft++, ft++) {
-                      char label[160]; void *fn = NULL;
-                      if (*oft & 0x80000000u) snprintf(label, sizeof label, "%s!#%u", dll, *oft & 0xFFFF);
-                      else {
-                          const char *nm = (const char *)(g_mem + *oft + 2);
-                          snprintf(label, sizeof label, "%s!%s", dll, nm); fn = shim_lookup(nm);
-                          if (fn && getenv("SL_CALLTRACE")) fn = make_call_trace(nm, fn);
-                      }
-                      if (fn) ok++; else { miss++; fprintf(stderr, "  [kosong] %s\n", label); }
-          #ifdef CAN_EXEC
-                      *ft = fn ? (U)(uintptr_t)fn : make_missing_stub(label);
-          #endif
-                  }
-                  fprintf(stderr, "[sl] (anak) %-14s shim=%3d  kosong=%3d\n", dll, ok, miss);
-                  tot_ok += ok; tot_miss += miss;
-              }
-              U entry_va = opt->imagebase + opt->entry;
-              fprintf(stderr, "[sl] (anak) total import: shim=%d kosong=%d, entry=0x%08x\n", tot_ok, tot_miss, entry_va);
-              free(buf);
-          
-              /* Update cmdline global dgn cmdline anak (game anak baca lewat GetCommandLineA) */
-              snprintf(g_cmdline, sizeof g_cmdline, "%s", cmdline_child ? cmdline_child : "");
-          
-          #ifdef CAN_EXEC
-              /* PEB sudah ada dari proses induk (g_peb), cukup update ImageBaseAddress-nya
-                 agar game anak yg baca PEB->ImageBaseAddress dpt nilai yg benar. */
-              if (g_peb) { U *peb = g_peb; peb[0x08 / 4] = g_image_base; }
-              fprintf(stderr, "[sl] exec_child_pe: lompat ke entry anak 0x%08x (TIDAK KEMBALI kalau game anak tidak return)\n", entry_va);
-              int rc = ((int (WINAPI *)(void))(uintptr_t)entry_va)();
-              fprintf(stderr, "[sl] exec_child_pe: entry anak KEMBALI, rc=%d (tidak lazim - launcher biasanya tidak lanjut stlh ini)\n", rc);
-              exit(rc); /* kalau game anak benar2 return, anggap proses selesai - jangan balik ke kode launcher lama yg sudah di-unmap/rusak */
-          #else
-              (void)cmdline_child;
-          #endif
-          }
-          
           int main(int argc, char **argv) {
               int i = 1; const char *root = NULL; int dry = 0;
               if (getenv("LL_TRACE")) g_trace = 1;
@@ -3067,6 +3212,9 @@ jobs:
               }
               if (i >= argc) { fprintf(stderr, "pakai: %s [--trace] [--dry] [--root DIR] game.exe [argumen game...]\n", argv[0]); return 2; }
               const char *exe = argv[i++];
+              { ssize_t rl = readlink("/proc/self/exe", g_self, sizeof g_self - 1);
+                if (rl > 0) g_self[rl] = 0; else g_self[0] = 0;
+                if (!strstr(g_self, "out_loader")) { if (!realpath(argv[0], g_self)) snprintf(g_self, sizeof g_self, "%s", argv[0]); } }
               char exe_copy[PATH_MAX]; snprintf(exe_copy, sizeof exe_copy, "%s", exe);
               snprintf(g_exe_base, sizeof g_exe_base, "%s", basename(exe_copy));
               if (root) snprintf(g_root, sizeof g_root, "%s", root);
@@ -3091,6 +3239,7 @@ jobs:
               setup_thread_teb(7u << 20);
               struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = segv_handler; sa.sa_flags = SA_SIGINFO;
               sigaction(SIGSEGV, &sa, NULL); sigaction(SIGILL, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+              dll_attach();
               fprintf(stderr, "[sl] lompat ke entry 0x%08x\n", entry);
               int rc = ((int (WINAPI *)(void))(uintptr_t)entry)();
               fprintf(stderr, "[sl] entry kembali, rc=%d\n", rc);
